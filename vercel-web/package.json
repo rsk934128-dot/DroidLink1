@@ -1,0 +1,12 @@
+{
+  "name": "droidlink-vercel-console",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DroidLink WebRTC & Remote Device Web Console for Vercel Hosting",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}

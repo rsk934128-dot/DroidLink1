@@ -1,0 +1,414 @@
+name: Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Version name (e.g. 1.0.0). Leave blank to auto-version as 1.0.<run_number>'
+        required: false
+        type: string
+      version_code:
+        description: 'Numeric versionCode (optional, defaults to GitHub run number)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        type: boolean
+        default: false
+      skip_tests:
+        description: 'Skip unit tests (for fast hotfix releases)'
+        required: false
+        type: boolean
+        default: false
+      release_notes:
+        description: 'Optional custom release notes (Bengali or English)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish DroidLink APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Gradle wrapper & debug keystore
+        run: |
+          chmod +x gradlew
+          if [ -s debug.keystore.base64 ] && [ ! -s debug.keystore ]; then
+            base64 -di debug.keystore.base64 > debug.keystore || rm -f debug.keystore
+          fi
+          if [ ! -s debug.keystore ]; then
+            echo "debug.keystore.base64 missing or empty; generating debug.keystore via keytool..."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -keypass android \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Resolve release version & tag
+        env:
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          IS_ROLLING_LATEST="false"
+          if [ "${{ github.event_name }}" = "push" ] && [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION_NAME="${TAG_NAME#v}"
+            RELEASE_TITLE="DroidLink ${TAG_NAME}"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            TAG_NAME="latest"
+            VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+            IS_ROLLING_LATEST="true"
+            RELEASE_TITLE="DroidLink Latest (v${VERSION_NAME})"
+          else
+            CLEAN_VER="${INPUT_VERSION_NAME#v}"
+            CLEAN_VER="$(echo "${CLEAN_VER}" | xargs)"
+            if [ -n "${CLEAN_VER}" ]; then
+              VERSION_NAME="${CLEAN_VER}"
+            else
+              VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+            fi
+            TAG_NAME="v${VERSION_NAME}"
+            RELEASE_TITLE="DroidLink ${TAG_NAME}"
+          fi
+
+          if [[ "${INPUT_VERSION_CODE}" =~ ^[0-9]+$ ]]; then
+            VERSION_CODE="${INPUT_VERSION_CODE}"
+          else
+            VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          fi
+
+          if [ "${INPUT_PRERELEASE}" = "true" ]; then
+            MAKE_LATEST="false"
+          else
+            MAKE_LATEST="true"
+          fi
+
+          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "IS_ROLLING_LATEST=${IS_ROLLING_LATEST}" >> "$GITHUB_ENV"
+          echo "MAKE_LATEST=${MAKE_LATEST}" >> "$GITHUB_ENV"
+          echo "RELEASE_TITLE=${RELEASE_TITLE}" >> "$GITHUB_ENV"
+          echo "Resolved release: ${RELEASE_TITLE} (tag=${TAG_NAME}, versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, makeLatest=${MAKE_LATEST})"
+
+      - name: Configure Google Services & Firebase config
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          GOOGLE_SERVICES_JSON_RAW: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          FIREBASE_DB_ID: ${{ secrets.FIRESTORE_DATABASE_ID }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, pathlib, shutil
+
+          gs_file = pathlib.Path("app/google-services.json")
+          root_gs = pathlib.Path("google-services.json")
+          fb_cfg = pathlib.Path("app/src/main/res/values/firebase_applet_config.xml")
+          raw_secret = os.environ.get("GOOGLE_SERVICES_JSON_RAW", "").lstrip("\ufeff").strip()
+          b64_secret = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "").lstrip("\ufeff").strip()
+          db_id_secret = os.environ.get("FIREBASE_DB_ID", "").strip()
+
+          def valid_gs(text: str):
+              try:
+                  obj = json.loads(text)
+                  return isinstance(obj, dict) and "client" in obj and "project_info" in obj
+              except Exception:
+                  return False
+
+          def decode_b64(val: str):
+              cleaned = "".join(val.split())
+              if not cleaned:
+                  return None
+              pad = (-len(cleaned)) % 4
+              if pad:
+                  cleaned += "=" * pad
+              for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+                  try:
+                      decoded = decoder(cleaned).decode("utf-8").lstrip("\ufeff").strip()
+                      if valid_gs(decoded):
+                          return decoded
+                  except Exception:
+                      pass
+              return None
+
+          mode = None
+          if raw_secret and valid_gs(raw_secret):
+              gs_file.write_text(raw_secret, encoding="utf-8")
+              mode = "secret"
+              print("Loaded app/google-services.json from GOOGLE_SERVICES_JSON secret.")
+          elif raw_secret and decode_b64(raw_secret):
+              gs_file.write_text(decode_b64(raw_secret), encoding="utf-8")
+              mode = "secret"
+              print("Decoded base64 app/google-services.json from GOOGLE_SERVICES_JSON secret.")
+          elif b64_secret and valid_gs(b64_secret):
+              gs_file.write_text(b64_secret, encoding="utf-8")
+              mode = "secret"
+              print("Loaded raw JSON app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret.")
+          elif b64_secret and decode_b64(b64_secret):
+              gs_file.write_text(decode_b64(b64_secret), encoding="utf-8")
+              mode = "secret"
+              print("Decoded app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret.")
+          elif gs_file.is_file() and valid_gs(gs_file.read_text(encoding="utf-8", errors="ignore")):
+              mode = "repo"
+              print("Using committed app/google-services.json from repository.")
+          elif root_gs.is_file() and valid_gs(root_gs.read_text(encoding="utf-8", errors="ignore")):
+              shutil.copyfile(root_gs, gs_file)
+              mode = "root-copy"
+              print("Copied root google-services.json into app/google-services.json.")
+          else:
+              placeholder = {
+                  "project_info": {
+                      "project_number": "000000000000",
+                      "project_id": "droidlink-ci-placeholder",
+                  },
+                  "client": [
+                      {
+                          "client_info": {
+                              "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                              "android_client_info": {"package_name": "com.aistudio.droidlink.qrxmvt"},
+                          },
+                          "oauth_client": [
+                              {
+                                  "client_id": "000000000000-placeholder.apps.googleusercontent.com",
+                                  "client_type": 3,
+                              }
+                          ],
+                          "api_key": [
+                              {"current_key": "CI_PLACEHOLDER_SET_GOOGLE_SERVICES_JSON_SECRET"}
+                          ],
+                      }
+                  ],
+                  "configuration_version": "1",
+              }
+              gs_file.write_text(json.dumps(placeholder, indent=2), encoding="utf-8")
+              mode = "placeholder"
+              print("::warning::Valid google-services.json not found in secrets or repo; using CI placeholder.")
+
+          if db_id_secret:
+              fb_cfg.parent.mkdir(parents=True, exist_ok=True)
+              fb_cfg.write_text(
+                  f'<?xml version="1.0" encoding="utf-8" standalone="no"?>\n'
+                  f'<resources>\n'
+                  f'    <string name="firestore_database_id" translatable="false">{db_id_secret}</string>\n'
+                  f'</resources>\n',
+                  encoding="utf-8",
+              )
+              print("Wrote firebase_applet_config.xml from FIRESTORE_DATABASE_ID secret.")
+          elif not fb_cfg.is_file():
+              fb_cfg.parent.mkdir(parents=True, exist_ok=True)
+              fb_cfg.write_text(
+                  '<?xml version="1.0" encoding="utf-8" standalone="no"?>\n'
+                  '<resources>\n'
+                  '    <string name="firestore_database_id" translatable="false">(default)</string>\n'
+                  '</resources>\n',
+                  encoding="utf-8",
+              )
+              print("::warning::firebase_applet_config.xml missing; created fallback resource.")
+
+          gh_env = os.environ.get("GITHUB_ENV")
+          if gh_env:
+              with open(gh_env, "a", encoding="utf-8") as f:
+                  f.write(f"GOOGLE_SERVICES_MODE={mode}\n")
+          PY
+
+      - name: Run unit tests
+        if: inputs.skip_tests != true
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Configure Release signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${GITHUB_WORKSPACE}/my-upload-key.jks"
+          USE_PROD_SIGNING="false"
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${SECRET_STORE_PASSWORD}" ] && [ -n "${SECRET_KEY_PASSWORD}" ]; then
+            if printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d ' \n\r\t' | base64 -d > "${KEYSTORE_FILE}" 2>/dev/null && [ -s "${KEYSTORE_FILE}" ]; then
+              USE_PROD_SIGNING="true"
+            else
+              rm -f "${KEYSTORE_FILE}"
+              echo "::warning::ANDROID_KEYSTORE_BASE64 is invalid base64; falling back to temporary CI keystore."
+            fi
+          fi
+          if [ "${USE_PROD_SIGNING}" = "true" ]; then
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=${SECRET_STORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=production" >> "$GITHUB_ENV"
+            echo "Using configured production release keystore from GitHub Secrets."
+          else
+            TEMP_PASS="droidlink-ci-${GITHUB_RUN_ID}"
+            keytool -genkeypair -v \
+              -keystore "${KEYSTORE_FILE}" \
+              -storepass "${TEMP_PASS}" \
+              -keypass "${TEMP_PASS}" \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=DroidLink CI, OU=Mobile, O=DroidLink, L=Dhaka, C=BD"
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=${TEMP_PASS}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${TEMP_PASS}" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=temporary" >> "$GITHUB_ENV"
+            echo "::warning::GitHub Secrets (ANDROID_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) not set. Signed with temporary CI keystore."
+          fi
+
+      - name: Build Release & Debug APKs
+        run: |
+          ./gradlew :app:assembleRelease :app:assembleDebug \
+            -PappVersionName="${VERSION_NAME}" \
+            -PappVersionCode="${VERSION_CODE}" \
+            --no-daemon
+
+      - name: Prepare APK artifacts & checksums
+        run: |
+          mkdir -p release-output
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          test -f "${RELEASE_APK}"
+          test -f "${DEBUG_APK}"
+
+          OUT_RELEASE="release-output/DroidLink-${TAG_NAME}-release.apk"
+          OUT_DEBUG="release-output/DroidLink-${TAG_NAME}-debug.apk"
+
+          cp "${RELEASE_APK}" "${OUT_RELEASE}"
+          cp "${DEBUG_APK}" "${OUT_DEBUG}"
+
+          RELEASE_SIZE="$(du -h "${OUT_RELEASE}" | cut -f1)"
+          DEBUG_SIZE="$(du -h "${OUT_DEBUG}" | cut -f1)"
+          echo "RELEASE_SIZE=${RELEASE_SIZE}" >> "$GITHUB_ENV"
+          echo "DEBUG_SIZE=${DEBUG_SIZE}" >> "$GITHUB_ENV"
+
+          (
+            cd release-output
+            sha256sum "DroidLink-${TAG_NAME}-release.apk" "DroidLink-${TAG_NAME}-debug.apk" > "DroidLink-${TAG_NAME}-sha256.txt"
+          )
+
+      - name: Generate Release Notes & Step Summary
+        env:
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+        run: |
+          RELEASE_SHA1="$(keytool -list -v -keystore "${GITHUB_WORKSPACE}/my-upload-key.jks" -storepass "${STORE_PASSWORD}" -alias upload 2>/dev/null | sed -n 's/.*SHA1: //p' | head -n1 || true)"
+          RELEASE_SHA256="$(keytool -list -v -keystore "${GITHUB_WORKSPACE}/my-upload-key.jks" -storepass "${STORE_PASSWORD}" -alias upload 2>/dev/null | sed -n 's/.*SHA256: //p' | head -n1 || true)"
+          DEBUG_SHA1="$(keytool -list -v -keystore "${GITHUB_WORKSPACE}/debug.keystore" -storepass android -alias androiddebugkey 2>/dev/null | sed -n 's/.*SHA1: //p' | head -n1 || true)"
+          DEBUG_SHA256="$(keytool -list -v -keystore "${GITHUB_WORKSPACE}/debug.keystore" -storepass android -alias androiddebugkey 2>/dev/null | sed -n 's/.*SHA256: //p' | head -n1 || true)"
+          BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          {
+            echo "# 🚀 DroidLink ${TAG_NAME}"
+            echo ""
+            echo "**Version:** \`${VERSION_NAME}\` · **Build:** \`${VERSION_CODE}\` · **Date:** \`${BUILD_DATE}\`"
+            echo ""
+            if [ -n "${CUSTOM_NOTES}" ]; then
+              echo "### 📝 রিলিজ নোট (Release Notes)"
+              echo "${CUSTOM_NOTES}"
+              echo ""
+            fi
+            echo "### 📦 ডাউনলোড ফাইল (Downloads)"
+            echo "| ফাইল | সাইজ | ব্যবহার |"
+            echo "|---|---|---|"
+            echo "| \`DroidLink-${TAG_NAME}-release.apk\` | \`${RELEASE_SIZE}\` | মূল রিলিজ APK (দৈনন্দিন ব্যবহারের জন্য) |"
+            echo "| \`DroidLink-${TAG_NAME}-debug.apk\` | \`${DEBUG_SIZE}\` | ডিবাগ/টেস্টিং APK (Firebase debug SHA-1 নিবন্ধিত থাকলে Google Sign-In সাথে সাথে কাজ করে) |"
+            echo "| \`DroidLink-${TAG_NAME}-sha256.txt\` | — | SHA-256 ফাইল যাচাই চেকসাম |"
+            echo ""
+            if [ "${SIGNING_MODE}" = "production" ]; then
+              echo "> ✅ **Signing:** স্থায়ী Release Keystore দিয়ে সাইন করা হয়েছে (আগের অ্যাপ আনইনস্টল না করেই আপডেট দেওয়া যাবে)।"
+            else
+              echo "> ⚠️ **Signing:** অস্থায়ী CI Keystore দিয়ে সাইন করা হয়েছে। Google Sign-In-এর জন্য **\`DroidLink-${TAG_NAME}-debug.apk\`** ইনস্টল করুন, অথবা \`ANDROID_KEYSTORE_BASE64\` Secret সেট করে রিলিজ SHA-1 Firebase Console-এ যোগ করুন।"
+            fi
+            if [ "${GOOGLE_SERVICES_MODE}" = "placeholder" ]; then
+              echo "> ⚠️ **Firebase:** CI placeholder \`google-services.json\` দিয়ে বিল্ড হয়েছে। লাইভ Google Sign-In ও Firestore-এর জন্য GitHub Secrets-এ \`GOOGLE_SERVICES_JSON\` যোগ করুন।"
+            else
+              echo "> ✅ **Firebase:** লাইভ \`google-services.json\` (\`${GOOGLE_SERVICES_MODE}\`) যুক্ত করা হয়েছে।"
+            fi
+            echo ""
+            echo "### 🔑 Signing Fingerprints (Firebase Console)"
+            echo "| Build | SHA-1 | SHA-256 |"
+            echo "|---|---|---|"
+            echo "| **Release** | \`${RELEASE_SHA1:-unavailable}\` | \`${RELEASE_SHA256:-unavailable}\` |"
+            echo "| **Debug** | \`${DEBUG_SHA1:-unavailable}\` | \`${DEBUG_SHA256:-unavailable}\` |"
+            echo ""
+            echo "### 🔐 SHA-256 Checksums"
+            echo '```text'
+            cat "release-output/DroidLink-${TAG_NAME}-sha256.txt"
+            echo '```'
+          } > release-output/RELEASE_NOTES.md
+          cat release-output/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup temporary build files
+        if: always()
+        run: |
+          rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks"
+          if [ "${GOOGLE_SERVICES_MODE}" != "repo" ]; then
+            rm -f "${GITHUB_WORKSPACE}/app/google-services.json"
+          fi
+
+      - name: Sync rolling latest tag
+        if: env.IS_ROLLING_LATEST == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "${TAG_NAME}" "${GITHUB_SHA}"
+          git push -f origin "refs/tags/${TAG_NAME}"
+
+      - name: Upload APK workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroidLink-${{ env.TAG_NAME }}-apks
+          path: |
+            release-output/DroidLink-${{ env.TAG_NAME }}-release.apk
+            release-output/DroidLink-${{ env.TAG_NAME }}-debug.apk
+            release-output/DroidLink-${{ env.TAG_NAME }}-sha256.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: "${{ env.RELEASE_TITLE }}"
+          body_path: release-output/RELEASE_NOTES.md
+          draft: false
+          prerelease: ${{ inputs.prerelease == true }}
+          make_latest: ${{ env.MAKE_LATEST }}
+          overwrite_files: true
+          generate_release_notes: true
+          files: |
+            release-output/DroidLink-${{ env.TAG_NAME }}-release.apk
+            release-output/DroidLink-${{ env.TAG_NAME }}-debug.apk
+            release-output/DroidLink-${{ env.TAG_NAME }}-sha256.txt

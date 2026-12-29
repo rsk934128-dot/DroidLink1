@@ -1,0 +1,407 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPinHash(h) {
+      return h is string && h.matches('^[a-f0-9]{64}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidDeviceRecord(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80 &&
+             data.deviceModel is string && data.deviceModel.size() >= 1 && data.deviceModel.size() <= 100 &&
+             data.androidVersion is string && data.androidVersion.size() >= 1 && data.androidVersion.size() <= 40 &&
+             data.online is bool &&
+             data.batteryPercent is int && data.batteryPercent >= 0 && data.batteryPercent <= 100 &&
+             data.accessibilityReady is bool &&
+             (!('vercelUrl' in data) || (data.vercelUrl is string && data.vercelUrl.size() <= 300)) &&
+             (!('controllerUids' in data) || (data.controllerUids is list && data.controllerUids.size() <= 20)) &&
+             (!('localIp' in data) || (data.localIp is string && data.localIp.size() <= 64)) &&
+             (!('tailscaleIp' in data) || (data.tailscaleIp is string && data.tailscaleIp.size() <= 64)) &&
+             (!('lastEvent' in data) || (data.lastEvent is string && data.lastEvent.size() <= 200)) &&
+             (!('sirenActive' in data) || data.sirenActive is bool) &&
+             (!('cameraStreaming' in data) || data.cameraStreaming is bool) &&
+             (!('screenMonitoring' in data) || data.screenMonitoring is bool) &&
+             (!('micActive' in data) || data.micActive is bool) &&
+             (!('emiLocked' in data) || data.emiLocked is bool) &&
+             (!('shizukuReady' in data) || data.shizukuReady is bool) &&
+             (!('gpsLat' in data) || (data.gpsLat is number && data.gpsLat >= -90 && data.gpsLat <= 90)) &&
+             (!('gpsLon' in data) || (data.gpsLon is number && data.gpsLon >= -180 && data.gpsLon <= 180)) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidRecordingLog(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 128 &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.callMode is string && data.callMode in ['OFFLINE_GSM', 'ONLINE_VOIP'] &&
+             data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000 &&
+             data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 1073741824 &&
+             data.syncStatus is string && data.syncStatus in ['PENDING', 'SYNCED', 'FAILED'] &&
+             (!('hasCloudAudio' in data) || data.hasCloudAudio is bool) &&
+             (!('audioChunkCount' in data) || (data.audioChunkCount is int && data.audioChunkCount >= 0 && data.audioChunkCount <= 100)) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidRecordingAudioChunk(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.index is int && data.index >= 0 && data.index <= 100 &&
+             data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 101 &&
+             data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 260000 &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPairLink(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80 &&
+             (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 160)) &&
+             isValidPinHash(data.pinHash) &&
+             data.controllerUids is list && data.controllerUids.size() <= 20 &&
+             data.active is bool &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPairedHost(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             isValidId(data.hostUid) &&
+             data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 80 &&
+             (!('hostEmail' in data) || (data.hostEmail is string && data.hostEmail.size() <= 160)) &&
+             isValidPinHash(data.pinHash) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidDirectCommand(data) {
+      return isValidId(data.hostUid) &&
+             isValidId(data.senderUid) &&
+             (!('senderEmail' in data) || (data.senderEmail is string && data.senderEmail.size() <= 160)) &&
+             isValidId(data.deviceId) &&
+             (!('pinHash' in data) || (data.pinHash is string && (data.pinHash.size() == 0 || isValidPinHash(data.pinHash)))) &&
+             data.type is string && data.type.size() >= 1 && data.type.size() <= 64 &&
+             (!('commandText' in data) || (data.commandText is string && data.commandText.size() <= 400)) &&
+             data.status is string && data.status in ['PENDING', 'DONE', 'FAILED'] &&
+             (!('result' in data) || (data.result is string && data.result.size() <= 1500)) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLiveFrame(data) {
+      return data.channel is string && data.channel in ['screen', 'camera', 'mic'] &&
+             data.frameBase64 is string && data.frameBase64.size() <= 350000 &&
+             data.width is int && data.width >= 0 && data.width <= 4096 &&
+             data.height is int && data.height >= 0 && data.height <= 48000 &&
+             data.seq is int && data.seq >= 0 &&
+             data.ts is int && data.ts >= 0 &&
+             data.lens is string && data.lens.size() <= 16 &&
+             data.source is string && data.source.size() <= 40 &&
+             data.active is bool &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAlertRecord(data) {
+      return data.category is string && data.category in ['sim', 'geofence', 'battery', 'emi', 'siren', 'system'] &&
+             data.severity is string && data.severity in ['info', 'warning', 'critical'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 300 &&
+             data.ts is int && data.ts >= 0 &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isAuthorizedDeviceController(userId, deviceId) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/users/$(userId)/devices/$(deviceId)) &&
+             'controllerUids' in get(/databases/$(database)/documents/users/$(userId)/devices/$(deviceId)).data &&
+             request.auth.uid in get(/databases/$(database)/documents/users/$(userId)/devices/$(deviceId)).data.controllerUids;
+    }
+
+    // Get-only hashed Pairing PIN lookup table (no enumeration/list allowed)
+    match /pairLinks/{pinHash} {
+      allow get: if isSignedIn() && isValidPinHash(pinHash);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidPinHash(pinHash) &&
+                       incoming().ownerUid == request.auth.uid &&
+                       incoming().pinHash == pinHash &&
+                       incoming().keys().hasAll([
+                         'ownerUid', 'ownerName', 'pinHash', 'controllerUids', 'active', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'ownerUid', 'ownerEmail', 'ownerName', 'pinHash', 'controllerUids', 'active', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidPairLink(incoming());
+
+      allow update: if isSignedIn() && isValidPinHash(pinHash) && (
+        (
+          isOwner(existing().ownerUid) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().pinHash == existing().pinHash &&
+          incoming().createdAt == existing().createdAt &&
+          isValidPairLink(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'ownerEmail', 'ownerName', 'controllerUids', 'active', 'updatedAt'
+          ])
+        ) || (
+          existing().active == true &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['controllerUids', 'updatedAt']) &&
+          incoming().controllerUids is list &&
+          incoming().controllerUids.size() <= 20 &&
+          !(request.auth.uid in existing().controllerUids) &&
+          request.auth.uid in incoming().controllerUids &&
+          incoming().controllerUids.hasAll(existing().controllerUids) &&
+          incoming().controllerUids.size() == existing().controllerUids.size() + 1 &&
+          isValidTimestamp(incoming().updatedAt)
+        )
+      );
+
+      allow delete: if isSignedIn() && isValidPinHash(pinHash) && isOwner(existing().ownerUid);
+    }
+
+    match /users/{userId}/devices/{deviceId} {
+      allow get: if isValidId(deviceId) && (
+        isOwner(userId) ||
+        (isSignedIn() && 'controllerUids' in resource.data && request.auth.uid in resource.data.controllerUids)
+      );
+      allow list: if isOwner(userId) ||
+                     (isSignedIn() && 'controllerUids' in resource.data && request.auth.uid in resource.data.controllerUids);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(deviceId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'deviceName', 'deviceModel', 'androidVersion',
+                         'online', 'batteryPercent', 'accessibilityReady', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'deviceName', 'deviceModel', 'androidVersion',
+                         'online', 'batteryPercent', 'accessibilityReady', 'vercelUrl',
+                         'controllerUids', 'localIp', 'tailscaleIp', 'lastEvent', 'sirenActive',
+                         'cameraStreaming', 'screenMonitoring', 'micActive', 'emiLocked',
+                         'shizukuReady', 'gpsLat', 'gpsLon', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidDeviceRecord(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(deviceId) &&
+                       isValidDeviceRecord(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'deviceName', 'deviceModel', 'androidVersion',
+                         'online', 'batteryPercent', 'accessibilityReady', 'vercelUrl',
+                         'controllerUids', 'localIp', 'tailscaleIp', 'lastEvent', 'sirenActive',
+                         'cameraStreaming', 'screenMonitoring', 'micActive', 'emiLocked',
+                         'shizukuReady', 'gpsLat', 'gpsLon', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(deviceId);
+
+      match /live/{channel} {
+        allow get: if isValidId(deviceId) &&
+                      channel in ['screen', 'camera', 'mic'] &&
+                      (isOwner(userId) || isAuthorizedDeviceController(userId, deviceId));
+        allow list: if false;
+
+        allow create, update: if isOwner(userId) &&
+                                 isValidId(deviceId) &&
+                                 channel in ['screen', 'camera', 'mic'] &&
+                                 incoming().channel == channel &&
+                                 incoming().keys().hasAll([
+                                   'channel', 'frameBase64', 'width', 'height',
+                                   'seq', 'ts', 'lens', 'source', 'active', 'updatedAt'
+                                 ]) &&
+                                 incoming().keys().hasOnly([
+                                   'channel', 'frameBase64', 'width', 'height',
+                                   'seq', 'ts', 'lens', 'source', 'active', 'updatedAt'
+                                 ]) &&
+                                 isValidLiveFrame(incoming());
+
+        allow delete: if isOwner(userId) &&
+                         isValidId(deviceId) &&
+                         channel in ['screen', 'camera', 'mic'];
+      }
+
+      match /alerts/{alertId} {
+        allow get: if isValidId(deviceId) &&
+                      isValidId(alertId) &&
+                      (isOwner(userId) || isAuthorizedDeviceController(userId, deviceId));
+        allow list: if isValidId(deviceId) &&
+                       (isOwner(userId) || isAuthorizedDeviceController(userId, deviceId));
+
+        allow create, update: if isOwner(userId) &&
+                                 isValidId(deviceId) &&
+                                 isValidId(alertId) &&
+                                 incoming().keys().hasAll([
+                                   'category', 'severity', 'title', 'message', 'ts', 'updatedAt'
+                                 ]) &&
+                                 incoming().keys().hasOnly([
+                                   'category', 'severity', 'title', 'message', 'ts', 'updatedAt'
+                                 ]) &&
+                                 isValidAlertRecord(incoming());
+
+        allow delete: if isOwner(userId) && isValidId(deviceId) && isValidId(alertId);
+      }
+    }
+
+    match /users/{userId}/recordings/{recordingId} {
+      allow get: if isOwner(userId) && isValidId(recordingId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(recordingId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'userId', 'deviceId', 'deviceName', 'title',
+                         'callMode', 'durationMs', 'fileSizeBytes', 'syncStatus', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'deviceId', 'deviceName', 'title',
+                         'callMode', 'durationMs', 'fileSizeBytes', 'syncStatus',
+                         'hasCloudAudio', 'audioChunkCount', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidRecordingLog(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(recordingId) &&
+                       isValidRecordingLog(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'deviceName', 'title', 'syncStatus', 'durationMs', 'fileSizeBytes',
+                         'hasCloudAudio', 'audioChunkCount', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(recordingId);
+
+      match /audioChunks/{chunkId} {
+        allow get: if isOwner(userId) && isValidId(recordingId) && isValidId(chunkId);
+        allow list: if isOwner(userId) && isValidId(recordingId);
+
+        allow create, update: if isOwner(userId) &&
+                                 isValidId(recordingId) &&
+                                 isValidId(chunkId) &&
+                                 incoming().userId == request.auth.uid &&
+                                 incoming().keys().hasAll([
+                                   'userId', 'index', 'totalChunks', 'dataBase64', 'updatedAt'
+                                 ]) &&
+                                 incoming().keys().hasOnly([
+                                   'userId', 'index', 'totalChunks', 'dataBase64', 'updatedAt'
+                                 ]) &&
+                                 isValidRecordingAudioChunk(incoming());
+
+        allow delete: if isOwner(userId) && isValidId(recordingId) && isValidId(chunkId);
+      }
+    }
+
+    match /users/{userId}/pairedHosts/{hostUid} {
+      allow get: if isOwner(userId) && isValidId(hostUid);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(hostUid) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().hostUid == hostUid &&
+                       incoming().keys().hasAll([
+                         'userId', 'hostUid', 'hostName', 'pinHash', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'hostUid', 'hostEmail', 'hostName', 'pinHash', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidPairedHost(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(hostUid) &&
+                       isValidPairedHost(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().hostUid == existing().hostUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'hostEmail', 'hostName', 'pinHash', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(hostUid);
+    }
+
+    match /users/{userId}/commands/{cmdId} {
+      allow get: if isValidId(cmdId) && (
+        isOwner(userId) ||
+        (isSignedIn() && existing().senderUid == request.auth.uid)
+      );
+      allow list: if isOwner(userId) ||
+                     (isSignedIn() && resource.data.senderUid == request.auth.uid);
+
+      allow create: if isSignedIn() &&
+                       isValidId(cmdId) &&
+                       incoming().hostUid == userId &&
+                       incoming().senderUid == request.auth.uid &&
+                       incoming().status == 'PENDING' &&
+                       incoming().keys().hasAll([
+                         'hostUid', 'senderUid', 'deviceId', 'type', 'status', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'hostUid', 'senderUid', 'senderEmail', 'deviceId', 'pinHash',
+                         'type', 'commandText', 'status', 'result', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidDirectCommand(incoming()) && (
+                         request.auth.uid == userId || (
+                           'pinHash' in incoming() &&
+                           isValidPinHash(incoming().pinHash) &&
+                           exists(/databases/$(database)/documents/pairLinks/$(incoming().pinHash)) &&
+                           get(/databases/$(database)/documents/pairLinks/$(incoming().pinHash)).data.ownerUid == userId &&
+                           get(/databases/$(database)/documents/pairLinks/$(incoming().pinHash)).data.active == true &&
+                           request.auth.uid in get(/databases/$(database)/documents/pairLinks/$(incoming().pinHash)).data.controllerUids
+                         )
+                       );
+
+      allow update: if isOwner(userId) &&
+                       isValidId(cmdId) &&
+                       isValidDirectCommand(incoming()) &&
+                       incoming().hostUid == existing().hostUid &&
+                       incoming().senderUid == existing().senderUid &&
+                       incoming().deviceId == existing().deviceId &&
+                       incoming().type == existing().type &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'status', 'result', 'updatedAt'
+                       ]);
+
+      allow delete: if isValidId(cmdId) && (
+        isOwner(userId) ||
+        (isSignedIn() && existing().senderUid == request.auth.uid)
+      );
+    }
+  }
+}
