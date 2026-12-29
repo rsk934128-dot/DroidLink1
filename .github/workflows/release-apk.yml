@@ -133,24 +133,67 @@ jobs:
           FIREBASE_DB_ID: ${{ secrets.FIRESTORE_DATABASE_ID }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, pathlib, shutil
+          import base64, json, os, pathlib, re, shutil
 
+          TARGET_PKG = "com.aistudio.droidlink.qrxmvt"
           gs_file = pathlib.Path("app/google-services.json")
-          root_gs = pathlib.Path("google-services.json")
+          candidates = [
+              pathlib.Path("app/google-services.json"),
+              pathlib.Path("app/src/debug/google-services.json"),
+              pathlib.Path("google-services.json"),
+          ]
           fb_cfg = pathlib.Path("app/src/main/res/values/firebase_applet_config.xml")
-          raw_secret = os.environ.get("GOOGLE_SERVICES_JSON_RAW", "").lstrip("\ufeff").strip()
-          b64_secret = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "").lstrip("\ufeff").strip()
+          raw_secret = os.environ.get("GOOGLE_SERVICES_JSON_RAW", "")
+          b64_secret = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
           db_id_secret = os.environ.get("FIREBASE_DB_ID", "").strip()
+          reasons = []
 
-          def valid_gs(text: str):
+          def strip_wrappers(text: str) -> str:
+              s = text.lstrip("\ufeff").strip()
+              # Strip markdown code fences if pasted from chat/docs
+              fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", s, flags=re.S | re.I)
+              if fence:
+                  s = fence.group(1).strip()
+              # Unwrap accidental single/double outer quotes around escaped JSON
+              if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+                  inner = s[1:-1].strip()
+                  if inner.startswith("{") or "\\\"" in inner:
+                      s = inner.replace('\\"', '"').replace("\\n", "\n")
+              return s
+
+          def parse_valid_gs(text: str, label: str):
+              cleaned = strip_wrappers(text)
+              if not cleaned:
+                  return None
               try:
-                  obj = json.loads(text)
-                  return isinstance(obj, dict) and "client" in obj and "project_info" in obj
-              except Exception:
-                  return False
+                  obj = json.loads(cleaned)
+              except Exception as exc:
+                  reasons.append(f"{label}: invalid JSON ({exc.__class__.__name__}: {exc})")
+                  return None
+              if not isinstance(obj, dict) or "client" not in obj or "project_info" not in obj:
+                  reasons.append(f"{label}: JSON is missing required 'project_info' or 'client' keys")
+                  return None
+              clients = obj.get("client") or []
+              matching = [
+                  c for c in clients
+                  if (c.get("client_info") or {}).get("android_client_info", {}).get("package_name") == TARGET_PKG
+              ]
+              if not matching:
+                  found_pkgs = [
+                      (c.get("client_info") or {}).get("android_client_info", {}).get("package_name")
+                      for c in clients
+                  ]
+                  reasons.append(f"{label}: missing package '{TARGET_PKG}' (found: {found_pkgs})")
+                  return None
+              has_web_client = any(
+                  o.get("client_type") == 3 for o in (matching[0].get("oauth_client") or [])
+              )
+              if not has_web_client:
+                  reasons.append(f"{label}: warning - package '{TARGET_PKG}' has no client_type=3 Web OAuth client")
+              return json.dumps(obj, indent=2)
 
-          def decode_b64(val: str):
-              cleaned = "".join(val.split())
+          def try_decode_b64(text: str, label: str):
+              cleaned = "".join(strip_wrappers(text).split())
               if not cleaned:
                   return None
               pad = (-len(cleaned)) % 4
@@ -158,38 +201,46 @@ jobs:
                   cleaned += "=" * pad
               for decoder in (base64.b64decode, base64.urlsafe_b64decode):
                   try:
-                      decoded = decoder(cleaned).decode("utf-8").lstrip("\ufeff").strip()
-                      if valid_gs(decoded):
-                          return decoded
+                      decoded = decoder(cleaned).decode("utf-8")
+                      parsed = parse_valid_gs(decoded, f"{label} (base64)")
+                      if parsed:
+                          return parsed
                   except Exception:
                       pass
               return None
 
           mode = None
-          if raw_secret and valid_gs(raw_secret):
-              gs_file.write_text(raw_secret, encoding="utf-8")
-              mode = "secret"
-              print("Loaded app/google-services.json from GOOGLE_SERVICES_JSON secret.")
-          elif raw_secret and decode_b64(raw_secret):
-              gs_file.write_text(decode_b64(raw_secret), encoding="utf-8")
-              mode = "secret"
-              print("Decoded base64 app/google-services.json from GOOGLE_SERVICES_JSON secret.")
-          elif b64_secret and valid_gs(b64_secret):
-              gs_file.write_text(b64_secret, encoding="utf-8")
-              mode = "secret"
-              print("Loaded raw JSON app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret.")
-          elif b64_secret and decode_b64(b64_secret):
-              gs_file.write_text(decode_b64(b64_secret), encoding="utf-8")
-              mode = "secret"
-              print("Decoded app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret.")
-          elif gs_file.is_file() and valid_gs(gs_file.read_text(encoding="utf-8", errors="ignore")):
-              mode = "repo"
-              print("Using committed app/google-services.json from repository.")
-          elif root_gs.is_file() and valid_gs(root_gs.read_text(encoding="utf-8", errors="ignore")):
-              shutil.copyfile(root_gs, gs_file)
-              mode = "root-copy"
-              print("Copied root google-services.json into app/google-services.json.")
+          diag = "OK"
+
+          if raw_secret.strip():
+              parsed = parse_valid_gs(raw_secret, "GOOGLE_SERVICES_JSON") or try_decode_b64(raw_secret, "GOOGLE_SERVICES_JSON")
+              if parsed:
+                  gs_file.write_text(parsed, encoding="utf-8")
+                  mode = "secret"
+                  print("Loaded app/google-services.json from GOOGLE_SERVICES_JSON secret.")
           else:
+              reasons.append("GOOGLE_SERVICES_JSON secret is empty or not set")
+
+          if not mode and b64_secret.strip():
+              parsed = parse_valid_gs(b64_secret, "GOOGLE_SERVICES_JSON_BASE64") or try_decode_b64(b64_secret, "GOOGLE_SERVICES_JSON_BASE64")
+              if parsed:
+                  gs_file.write_text(parsed, encoding="utf-8")
+                  mode = "secret"
+                  print("Loaded app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret.")
+
+          if not mode:
+              for cand in candidates:
+                  if cand.is_file():
+                      parsed = parse_valid_gs(cand.read_text(encoding="utf-8", errors="ignore"), str(cand))
+                      if parsed:
+                          if cand != gs_file:
+                              shutil.copyfile(cand, gs_file)
+                          gs_file.write_text(parsed, encoding="utf-8")
+                          mode = "repo" if cand == gs_file else "repo-copy"
+                          print(f"Using valid google-services.json from repository file: {cand}")
+                          break
+
+          if not mode:
               placeholder = {
                   "project_info": {
                       "project_number": "000000000000",
@@ -199,7 +250,7 @@ jobs:
                       {
                           "client_info": {
                               "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
-                              "android_client_info": {"package_name": "com.aistudio.droidlink.qrxmvt"},
+                              "android_client_info": {"package_name": TARGET_PKG},
                           },
                           "oauth_client": [
                               {
@@ -216,7 +267,8 @@ jobs:
               }
               gs_file.write_text(json.dumps(placeholder, indent=2), encoding="utf-8")
               mode = "placeholder"
-              print("::warning::Valid google-services.json not found in secrets or repo; using CI placeholder.")
+              diag = "; ".join(reasons) if reasons else "No valid google-services.json found"
+              print(f"::warning::Valid google-services.json not found ({diag}); using CI placeholder.")
 
           if db_id_secret:
               fb_cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -243,6 +295,7 @@ jobs:
           if gh_env:
               with open(gh_env, "a", encoding="utf-8") as f:
                   f.write(f"GOOGLE_SERVICES_MODE={mode}\n")
+                  f.write(f"GOOGLE_SERVICES_DIAG={diag.replace(chr(10), ' ')}\n")
           PY
 
       - name: Run unit tests
@@ -353,7 +406,8 @@ jobs:
               echo "> ⚠️ **Signing:** অস্থায়ী CI Keystore দিয়ে সাইন করা হয়েছে। Google Sign-In-এর জন্য **\`DroidLink-${TAG_NAME}-debug.apk\`** ইনস্টল করুন, অথবা \`ANDROID_KEYSTORE_BASE64\` Secret সেট করে রিলিজ SHA-1 Firebase Console-এ যোগ করুন।"
             fi
             if [ "${GOOGLE_SERVICES_MODE}" = "placeholder" ]; then
-              echo "> ⚠️ **Firebase:** CI placeholder \`google-services.json\` দিয়ে বিল্ড হয়েছে। লাইভ Google Sign-In ও Firestore-এর জন্য GitHub Secrets-এ \`GOOGLE_SERVICES_JSON\` যোগ করুন।"
+              echo "> ⚠️ **Firebase:** CI placeholder \`google-services.json\` দিয়ে বিল্ড হয়েছে। **কারণ:** \`${GOOGLE_SERVICES_DIAG:-missing}\`।"
+              echo "> 👉 GitHub-এ **Settings → Secrets and variables → Actions → Repository secrets → New repository secret** এ গিয়ে নাম দিন \`GOOGLE_SERVICES_JSON\` (Variables-এ নয়!), তারপর \`app/google-services.json\`-এর পুরো লেখা পেস্ট করে **Release Android APK** পুনরায় Run করুন এবং **নতুন \`debug.apk\`** ইনস্টল করুন।"
             else
               echo "> ✅ **Firebase:** লাইভ \`google-services.json\` (\`${GOOGLE_SERVICES_MODE}\`) যুক্ত করা হয়েছে।"
             fi

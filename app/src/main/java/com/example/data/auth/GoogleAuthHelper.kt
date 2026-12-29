@@ -256,9 +256,9 @@ fun onGoogleSignInClicked(
     if (clientId.isBlank() || clientId.startsWith("000000000000-placeholder")) {
         onAuthError(
             if (useBengali) {
-                "এই GitHub APK-তে লাইভ google-services.json নেই (AI Studio থেকে GitHub-এ push করার সময় ফাইলটি যায়নি)। GitHub Settings → Secrets → Actions-এ `GOOGLE_SERVICES_JSON` নামে `app/google-services.json`-এর লেখা পেস্ট করুন, তারপর নতুন Build দিয়ে `debug.apk` ইনস্টল করুন।"
+                "এই APK-তে লাইভ google-services.json নেই (পুরোনো বা placeholder বিল্ড)। GitHub → Settings → Secrets and variables → Actions → Repository secrets-এ `GOOGLE_SERVICES_JSON` নামে `app/google-services.json`-এর পুরো JSON পেস্ট করুন (Variables-এ নয়), তারপর Actions → Release Android APK পুনরায় Run করে নতুন `debug.apk` ইনস্টল করুন।"
             } else {
-                "This GitHub APK was built without a live google-services.json. Add GOOGLE_SERVICES_JSON in GitHub Settings → Secrets → Actions, rebuild, and install debug.apk."
+                "This APK was built without a live google-services.json (placeholder build). Add `GOOGLE_SERVICES_JSON` under GitHub Settings → Secrets and variables → Actions → Repository secrets (not Variables), re-run Release Android APK, and install the newly built debug.apk."
             }
         )
         return
